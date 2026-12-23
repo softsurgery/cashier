@@ -1,4 +1,4 @@
-import { DeepPartial } from 'typeorm';
+import { DeepPartial, FindManyOptions } from 'typeorm';
 import { AbstractCrudService } from '../../../shared/database/services/abstract-crud.service';
 import { OrderEntity } from '../entities/order.entity';
 import { OrderRepository } from '../repositories/order.repository';
@@ -15,6 +15,21 @@ export class OrderService extends AbstractCrudService<OrderEntity> {
 
   constructor() {
     super(new OrderRepository());
+  }
+
+  async findAll(query: FindManyOptions<OrderEntity> = {}): Promise<OrderEntity[]> {
+    const where = query.where as any;
+
+    if (where && Array.isArray(where.status)) {
+      const statuses = where.status;
+      const normalizedWhere = statuses.map((status: unknown) => ({ ...where, status }));
+      return this.repository.findAll({
+        ...query,
+        where: normalizedWhere as FindManyOptions<OrderEntity>['where'],
+      });
+    }
+
+    return this.repository.findAll(query);
   }
 
   private async findActiveOrderByTableId(tableId: number): Promise<OrderEntity | null> {
@@ -78,14 +93,33 @@ export class OrderService extends AbstractCrudService<OrderEntity> {
   async pay(id: number, amount: number): Promise<OrderEntity> {
     const order = await this.repository.findOneById(id);
     if (!order) throw new Error('No order found');
-    if (order.total - amount < 0) throw new Error('Payment amount exceeds order total');
+    if (order.status === OrderStatus.PAID) throw new Error('Order is already fully paid');
 
-    order.paidAmount = Number((Number(order.paidAmount ?? 0) + amount).toFixed(2));
+    const total = Number(order.total);
+    const currentPaidAmount = Number(order.paidAmount ?? 0);
+    const paymentAmount = Number(amount);
+    if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
+      throw new Error('Payment amount must be greater than zero');
+    }
 
-    if (order.total === order.paidAmount) {
+    const paidAmount = Number((currentPaidAmount + paymentAmount).toFixed(2));
+    if (paidAmount > total) throw new Error('Payment amount exceeds order total');
+
+    order.paidAmount = paidAmount;
+
+    if (paidAmount === total) {
       order.status = OrderStatus.PAID;
-      if (order.tableId !== undefined) {
-        await this.tableRepository.update(order.tableId, { status: TableStatus.AVAILABLE });
+      if (typeof order.tableId === 'number') {
+        await this.repository.save(order);
+        const activeOrder = await this.findActiveOrderByTableId(order.tableId);
+        await this.tableRepository.update(order.tableId, {
+          status: activeOrder ? TableStatus.OCCUPIED : TableStatus.AVAILABLE,
+        });
+        const paidOrder = await this.repository.findOne({
+          where: { id },
+          relations: ['products', 'products.product'],
+        });
+        return paidOrder ?? order;
       }
     } else {
       order.status = OrderStatus.PARTIALLY_PAID;
@@ -106,14 +140,29 @@ export class OrderService extends AbstractCrudService<OrderEntity> {
     const paidAmount = Number(existingOrder.paidAmount ?? 0);
     const newTotal = Number(data.total ?? existingOrder.total);
 
-    if (paidAmount >= newTotal) throw new Error('Mutation not Possible at this state');
+    if (!Number.isFinite(newTotal) || newTotal <= 0) {
+      throw new Error('Order total must be greater than zero');
+    }
+    if (paidAmount > newTotal) throw new Error('Mutation not Possible at this state');
 
     existingOrder.total = newTotal;
     existingOrder.paidAmount = paidAmount;
+
+    if (paidAmount === newTotal) {
+      existingOrder.status = OrderStatus.PAID;
+    } else if (paidAmount > 0) {
+      existingOrder.status = OrderStatus.PARTIALLY_PAID;
+    } else {
+      existingOrder.status = OrderStatus.UNPAID;
+    }
+
     await this.repository.save(existingOrder);
 
-    if (existingOrder.tableId !== undefined) {
-      await this.tableRepository.update(existingOrder.tableId, { status: TableStatus.OCCUPIED });
+    if (typeof existingOrder.tableId === 'number') {
+      const activeOrder = await this.findActiveOrderByTableId(existingOrder.tableId);
+      await this.tableRepository.update(existingOrder.tableId, {
+        status: activeOrder ? TableStatus.OCCUPIED : TableStatus.AVAILABLE,
+      });
     }
 
     return this.repository.findOne({
